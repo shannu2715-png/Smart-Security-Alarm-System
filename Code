@@ -1,0 +1,390 @@
+
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <esp_timer.h>
+#include <img_converters.h>
+#include <Arduino.h>
+#include "fb_gfx.h"
+#include "camera_index.h"
+#include "esp_http_server.h"
+
+// ===================== USER SETTINGS =====================
+const char* ssid      = "Sai";
+const char* password  = "sai272008";
+const char* botToken  = "9144782262:AAGBFBTh94UbXaReNySz1ewr7_QQwC-On94";
+const char* chatID    = "8821522463";
+
+#define ENABLE_STREAM true   // set to false to disable the (password-less) live stream
+// =========================================================
+
+WiFiClientSecure clientTCP;
+
+// ---------- Pins ----------
+#define PIR_PIN     13
+#define GREEN_LED   12
+#define BUZZER_PIN  15   // active buzzer
+#define RED_LED      2
+
+// ---------- Timing ----------
+const unsigned long pirWarmup      = 30000;  // ignore PIR for 30 s after boot
+const unsigned long motionCooldown = 15000;  // 15 s between detections
+const unsigned long waitTimeout    = 60000;  // no answer -> back to idle
+const unsigned long allowTime      = 10000;  // green LED duration
+const unsigned long denyTime       = 8000;   // red LED + buzzer duration
+const unsigned long pollInterval   = 2000;   // Telegram check interval
+const unsigned long wifiRetryEvery = 10000;
+
+// ---------- State ----------
+enum State { IDLE, WAITING, ALLOWED, DENIED };
+State state = IDLE;
+bool armed = true;
+unsigned long stateStart = 0;
+unsigned long lastMotionTime = 0;
+unsigned long lastPoll = 0;
+unsigned long lastWifiTry = 0;
+unsigned long lastBeep = 0;
+bool buzzerOn = false;
+long lastUpdateId = 0;
+
+// Streaming support
+#define CAMERA_MODEL_AI_THINKER
+#include "camera_pins.h"
+void startCameraServer(); // declared in camera_web_server.cpp (keep this in sketch folder)
+
+// ---------- Helpers ----------
+void setOutputs(bool red, bool green, bool buzzer) {
+  digitalWrite(RED_LED, red ? HIGH : LOW);
+  digitalWrite(GREEN_LED, green ? HIGH : LOW);
+  digitalWrite(BUZZER_PIN, buzzer ? HIGH : LOW);
+  buzzerOn = buzzer;
+}
+
+String urlEncode(const String& s) {
+  String out = "";
+  const char* hex = "0123456789ABCDEF";
+  for (size_t i = 0; i < s.length(); i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+// Simple HTTPS GET to the Telegram API, returns the response body
+String telegramGet(const String& path) {
+  if (WiFi.status() != WL_CONNECTED) return "";
+  WiFiClientSecure c;
+  c.setInsecure();
+  if (!c.connect("api.telegram.org", 443, 5000)) return "";
+  c.print("GET /bot" + String(botToken) + "/" + path +
+          " HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+  unsigned long t = millis();
+  String resp = "";
+  while ((c.connected() || c.available()) && millis() - t < 5000) {
+    while (c.available()) {
+      resp += (char)c.read();
+      if (resp.length() > 6000) break;
+    }
+    if (resp.length() > 6000) break;
+    delay(1);
+  }
+  c.stop();
+  int body = resp.indexOf("\r\n\r\n");
+  if (body >= 0) resp = resp.substring(body + 4);
+  return resp;
+}
+
+void sendMessage(const String& text) {
+  telegramGet("sendMessage?chat_id=" + String(chatID) + "&text=" + urlEncode(text));
+}
+
+// Capture a fresh frame (first frame is discarded because it is often stale)
+camera_fb_t* captureFrame() {
+  camera_fb_t* old = esp_camera_fb_get();
+  if (old) esp_camera_fb_return(old);
+  delay(50);
+  return esp_camera_fb_get();
+}
+
+void sendPhotoTelegram(camera_fb_t* fb, const String& caption, bool withButtons) {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  clientTCP.stop();
+  clientTCP.setInsecure();
+  if (!clientTCP.connect("api.telegram.org", 443)) {
+    Serial.println("Telegram connection failed");
+    return;
+  }
+  String boundary = "ESP32CAMBOUNDARY";
+  String startRequest = "--" + boundary + "\r\n";
+  startRequest += "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
+  startRequest += String(chatID) + "\r\n--" + boundary + "\r\n";
+  startRequest += "Content-Disposition: form-data; name=\"caption\"\r\n\r\n";
+  startRequest += caption + "\r\n--" + boundary + "\r\n";
+  if (withButtons) {
+    startRequest += "Content-Disposition: form-data; name=\"reply_markup\"\r\n\r\n";
+    startRequest += "{\"inline_keyboard\":[[{\"text\":\"✅ Allow\",\"callback_data\":\"allow\"},{\"text\":\"🚫 Deny\",\"callback_data\":\"deny\"}]]}\r\n--" + boundary + "\r\n";
+  }
+  startRequest += "Content-Disposition: form-data; name=\"photo\"; filename=\"image.jpg\"\r\n";
+  startRequest += "Content-Type: image/jpeg\r\n\r\n";
+  String endRequest = "\r\n--" + boundary + "--\r\n";
+
+  int contentLength = startRequest.length() + fb->len + endRequest.length();
+
+  String headers = "POST /bot" + String(botToken) + "/sendPhoto HTTP/1.1\r\n";
+  headers += "Host: api.telegram.org\r\n";
+  headers += "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
+  headers += "Content-Length: " + String(contentLength) + "\r\n\r\n";
+
+  clientTCP.print(headers);
+  clientTCP.print(startRequest);
+
+  // send the photo in chunks (more reliable than one big write)
+  size_t sent = 0;
+  while (sent < fb->len) {
+    size_t n = fb->len - sent;
+    if (n > 1024) n = 1024;
+    clientTCP.write(fb->buf + sent, n);
+    sent += n;
+  }
+  clientTCP.print(endRequest);
+
+  delay(500);
+  unsigned long t = millis();
+  while (clientTCP.connected() && millis() - t < 8000) {
+    String line = clientTCP.readStringUntil('\n');
+    if (line == "\r") break;
+  }
+  clientTCP.stop();
+  Serial.println("📸 Photo sent to Telegram");
+}
+
+void goIdle() {
+  state = IDLE;
+  setOutputs(false, false, false);
+}
+
+// ---------- Telegram command handling ----------
+long parseLongAfter(const String& s, const String& key, int from = 0) {
+  int p = s.indexOf(key, from);
+  if (p < 0) return -1;
+  p += key.length();
+  int e = p;
+  while (e < (int)s.length() && isDigit(s[e])) e++;
+  return s.substring(p, e).toInt();
+}
+
+void handleCallback(const String& resp) {
+  const String key = "\"callback_query\":{\"id\":\"";
+  int cq = resp.indexOf(key);
+  int idStart = cq + key.length();
+  String cbId = resp.substring(idStart, resp.indexOf('"', idStart));
+
+  // only accept presses from YOUR chat
+  if (resp.indexOf("\"from\":{\"id\":" + String(chatID) + ",") < 0) {
+    Serial.println("Ignored press from unknown user");
+    telegramGet("answerCallbackQuery?callback_query_id=" + cbId);
+    return;
+  }
+
+  if (state != WAITING) {
+    telegramGet("answerCallbackQuery?callback_query_id=" + cbId + "&text=Expired");
+    return;
+  }
+
+  if (resp.indexOf("\"data\":\"allow\"") > 0) {
+    state = ALLOWED;
+    stateStart = millis();
+    setOutputs(false, true, false);
+    telegramGet("answerCallbackQuery?callback_query_id=" + cbId + "&text=Allowed");
+    Serial.println("✅ Allowed");
+  } else if (resp.indexOf("\"data\":\"deny\"") > 0) {
+    state = DENIED;
+    stateStart = millis();
+    setOutputs(true, false, true);
+    lastBeep = millis();
+    telegramGet("answerCallbackQuery?callback_query_id=" + cbId + "&text=Denied");
+    Serial.println("🚫 Denied - alarm!");
+  } else {
+    telegramGet("answerCallbackQuery?callback_query_id=" + cbId);
+  }
+}
+
+void handleMessage(const String& resp) {
+  if (resp.indexOf("\"from\":{\"id\":" + String(chatID) + ",") < 0) {
+    Serial.println("Ignored message from unknown user");
+    return;
+  }
+  int t = resp.indexOf("\"text\":\"");
+  if (t < 0) return;
+  t += 8;
+  String text = resp.substring(t, resp.indexOf('"', t));
+  text.toLowerCase();
+
+  if (text.startsWith("/arm")) {
+    armed = true;
+    sendMessage("🔒 System ARMED");
+  } else if (text.startsWith("/disarm")) {
+    armed = false;
+    goIdle();
+    sendMessage("🔓 System DISARMED");
+  } else if (text.startsWith("/status")) {
+    String s = "📊 Status\n";
+    s += armed ? "Armed: YES\n" : "Armed: NO\n";
+    const char* names[] = {"Idle", "Waiting for answer", "Allowed", "Alarm"};
+    s += "State: " + String(names[state]) + "\n";
+    s += "IP: " + WiFi.localIP().toString() + "\n";
+    s += "Wi-Fi signal: " + String(WiFi.RSSI()) + " dBm\n";
+    s += "Uptime: " + String(millis() / 60000) + " min";
+    sendMessage(s);
+  } else if (text.startsWith("/photo")) {
+    camera_fb_t* fb = captureFrame();
+    if (fb) {
+      sendPhotoTelegram(fb, "📷 Snapshot", false);
+      esp_camera_fb_return(fb);
+    } else {
+      sendMessage("Camera capture failed");
+    }
+  } else if (text.startsWith("/start") || text.startsWith("/help")) {
+    sendMessage("Commands:\n/arm - enable alarm\n/disarm - disable alarm\n/status - system info\n/photo - take snapshot");
+  }
+}
+
+void checkTelegramCommands() {
+  String resp = telegramGet("getUpdates?limit=1&offset=" + String(lastUpdateId + 1));
+  if (resp.length() == 0) return;
+  long id = parseLongAfter(resp, "\"update_id\":");
+  if (id < 0) return;
+  lastUpdateId = id;
+
+  if (resp.indexOf("\"callback_query\":{\"id\":\"") >= 0) {
+    handleCallback(resp);
+  } else if (resp.indexOf("\"message\":") >= 0) {
+    handleMessage(resp);
+  }
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PIR_PIN, INPUT);
+  pinMode(RED_LED, OUTPUT);
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  setOutputs(false, false, false);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  config.xclk_freq_hz = 20000000;
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.frame_size = FRAMESIZE_VGA;   // better photo quality
+  config.jpeg_quality = 10;
+  config.fb_count = 2;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.grab_mode = CAMERA_GRAB_LATEST;
+
+  if (esp_camera_init(&config) != ESP_OK) {
+    Serial.println("Camera init failed - restarting");
+    delay(3000);
+    ESP.restart();
+  }
+  Serial.println("Camera Ready!");
+
+#if ENABLE_STREAM
+  startCameraServer();
+  Serial.print("Stream Link: http://");
+  Serial.println(WiFi.localIP());
+#endif
+
+  // Skip any old Telegram updates so stale button presses don't trigger the alarm
+  String r = telegramGet("getUpdates?offset=-1");
+  long id = parseLongAfter(r, "\"update_id\":");
+  if (id >= 0) lastUpdateId = id;
+
+  sendMessage("✅ Security system online. PIR warming up (30 s).\nSend /help for commands.");
+}
+
+// ---------- Main loop ----------
+void loop() {
+  // Wi-Fi auto reconnect
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > wifiRetryEvery) {
+    lastWifiTry = millis();
+    Serial.println("WiFi lost - reconnecting...");
+    WiFi.disconnect();
+    WiFi.reconnect();
+  }
+
+  // 1. Poll Telegram for button presses and commands
+  if (millis() - lastPoll > pollInterval) {
+    lastPoll = millis();
+    checkTelegramCommands();
+  }
+
+  // 2. Motion -> red LED on, photo with Allow/Deny buttons
+  if (armed && state == IDLE && millis() > pirWarmup &&
+      digitalRead(PIR_PIN) == HIGH && millis() - lastMotionTime > motionCooldown) {
+    lastMotionTime = millis();
+    Serial.println("🚨 Motion detected!");
+    setOutputs(true, false, false);
+
+    camera_fb_t* fb = captureFrame();
+    if (!fb) {
+      Serial.println("Camera capture failed");
+      goIdle();
+      return;
+    }
+
+    sendPhotoTelegram(fb, "⚠️ Motion Detected!", true);
+    esp_camera_fb_return(fb);
+    state = WAITING;
+    stateStart = millis();
+  }
+
+  // 3. Timers
+  if (state == WAITING && millis() - stateStart > waitTimeout) {
+    goIdle();
+    Serial.println("No response - back to idle");
+  }
+  if (state == ALLOWED && millis() - stateStart > allowTime) goIdle();
+  if (state == DENIED && millis() - stateStart > denyTime) goIdle();
+
+  // 4. Beeping pattern while the alarm is active
+  if (state == DENIED && millis() - lastBeep > 250) {
+    lastBeep = millis();
+    buzzerOn = !buzzerOn;
+    digitalWrite(BUZZER_PIN, buzzerOn ? HIGH : LOW);
+  }
+}
